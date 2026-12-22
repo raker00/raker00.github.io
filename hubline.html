@@ -140,6 +140,9 @@ dialog{max-height:94dvh;padding:14px 20px}}
 <section id="v-set" hidden>
  <h2>Your bike</h2><div id="fields"></div>
  <p class="mut">Speed and distance depend on pole pairs and wheel diameter. Check speed against GPS once, then adjust the diameter.</p>
+ <h2>Voltage calibration</h2>
+ <p class="mut">Measure the battery with a multimeter at the ESC's power leads while connected, with the motor off, and type what it says. Set it back to 1 if you ever flash firmware that fixes the reading.</p>
+ <div class="btns"><input id="mm" inputmode="decimal" placeholder="83.3" aria-label="Multimeter reading in volts" style="width:120px"><button id="mmB" class="go">Calibrate</button></div><p id="mmT" role="status"></p>
  <h2>CAN bus</h2>
  <p class="mut">Leave the CAN ID at -1 when Bluetooth is built into the ESC. Only use this with a VESC Express in between.</p>
  <div class="btns"><button id="scan">Find controller on CAN</button></div><p id="canT"></p>
@@ -157,12 +160,12 @@ const C={FW:0,VALUES:4,TERM:20,PRINT:21,FWD:34,PING:62,DETECT:11,CONF:14,SETCONF
 const FAULTS=['None','Over voltage','Under voltage','Gate driver','Absolute over current','Controller too hot','Motor too hot','Gate driver over voltage','Gate driver under voltage','MCU under voltage','Watchdog reboot','Encoder SPI','Encoder signal too low','Encoder signal too high','Flash corruption','Current sensor 1 offset','Current sensor 2 offset','Current sensor 3 offset','Unbalanced currents','Brake (BRK)','Resolver LOT','Resolver DOS','Resolver LOS','App config corrupted','Motor config corrupted','Encoder: no magnet','Encoder: magnet too strong','Phase filter','Encoder fault','Low-voltage output','Encoder slip','Overspeed','Underspeed','Absolute overspeed','Throttle range'];
 
 // ---------- settings ----------
-const F=[['pp','Motor pole pairs',23,1,60],['dia','Wheel diameter (mm)',737,100,1200],['cells','Battery cells in series',20,3,40],['maxw','Power bar full scale (W)',4000,100,50000],['tm','Motor warning (°C)',100,30,180],['tf','Controller warning (°C)',80,30,120],['bms','BMS current limit (A)',80,5,500],['can','CAN ID (-1 = direct)',-1,-1,254]];
+const F=[['pp','Motor pole pairs',23,1,60],['dia','Wheel diameter (mm)',737,100,1200],['cells','Battery cells in series',20,3,40],['maxw','Power bar full scale (W)',4000,100,50000],['tm','Motor warning (°C)',100,30,180],['tf','Controller warning (°C)',80,30,120],['bms','BMS current limit (A)',80,5,500],['vcal','Voltage correction factor',1,.9,1.1],['can','CAN ID (-1 = direct)',-1,-1,254]];
 const S=Object.fromEntries(F.map(f=>[f[0],f[2]]));
 try{Object.assign(S,JSON.parse(localStorage.getItem('hubline')||'{}'))}catch{}
 const save=()=>{try{localStorage.setItem('hubline',JSON.stringify(S))}catch{}};
 $('fields').innerHTML=F.map(f=>`<label>${f[1]}<input id="f-${f[0]}" type="text" inputmode="${f[0]=='can'?'text':'decimal'}"></label>`).join('');
-for(const [k,,,lo,hi] of F){const e=$('f-'+k);e.value=S[k];e.onchange=()=>{const n=parseFloat(e.value.replace(',','.'));if(n>=lo&&n<=hi){S[k]=/dia|maxw|tm|tf|bms/.test(k)?n:Math.round(n);save();syncTune()}e.value=S[k]}}
+for(const [k,,,lo,hi] of F){const e=$('f-'+k);e.value=S[k];e.onchange=()=>{const n=parseFloat(e.value.replace(',','.'));if(n>=lo&&n<=hi){S[k]=/dia|maxw|tm|tf|bms|vcal/.test(k)?n:Math.round(n);save();syncTune()}e.value=S[k]}}
 
 // ---------- packets ----------
 const crc=b=>{let c=0;for(const x of b){c^=x<<8;for(let i=0;i<8;i++)c=c&0x8000?(c<<1^0x1021)&0xffff:c<<1&0xffff}return c};
@@ -278,7 +281,9 @@ const soc=c=>{if(c<=3)return 0;for(let i=1;i<CURVE.length;i++)if(c<=CURVE[i][0])
 const thrOK=()=>thr&&thr.volt>.05&&Date.now()-thr.t<800;
 let log=[],events=[],peak={},base=null,lastEv=0,lastFault=0,vs=null,shownAlert='';
 const HEAD=['time','km/h','erpm','volt','batt_A','motor_A','Id_A','Iq_A','duty_%','motor_C','ctrl_C','fault','throttle_%','throttle_V','Vd','Vq','hall_err_mean','hall_err_max'];
+let rawV=null;
 function sample(r){
+ if(!demoT){rawV=r.v;for(const k of ['v','wh','whc'])r[k]*=S.vcal}
  const now=Date.now(),circ=Math.PI*S.dia/1000;
  const kmh=Math.abs(r.erpm)/S.pp*circ*.06,w=r.v*r.ib;
  // Tachometer counters restart from zero when the controller reboots.
@@ -309,6 +314,13 @@ function drawEv(){$('events').innerHTML=events.length?events.map(e=>`<div class=
 const G=[['kmh','Top speed','km/h'],['w','Peak power','W'],['im','Peak motor current','A'],['ib','Peak battery current','A'],['rg','Peak regen','A'],['sag','Lowest voltage','V'],['tm','Hottest motor','°C'],['used','Energy used','Wh']];
 $('grid').innerHTML=G.map(g=>`<div><dt>${g[1]}</dt><dd><span id="g-${g[0]}">–</span> <small>${g[2]}</small></dd></div>`).join('');
 const txt=(i,t)=>{const e=$(i);if(e.textContent!==t)e.textContent=t};
+$('mmB').onclick=()=>{
+ const t=$('mm').value.trim(),v=/^\d+([.,]\d+)?$/.test(t)?+t.replace(',','.'):NaN,l=log[log.length-1],say=x=>$('mmT').textContent=x;
+ if(!live||!rawV||!l||Date.now()-l[0]>1500)return say('Connect to the ESC first.');
+ if(l[1]>1||Math.abs(l[5])>1)return say('Stop the motor first. Voltage sags under load.');
+ if(Object.keys(edits).length)return say('Save or discard your Tune changes first.');
+ const f=v/rawV;if(!(f>=.9&&f<=1.1))return say(`The ESC reads ${rawV.toFixed(1)} V. That is more than 10% away, so check the number.`);
+ S.vcal=+f.toFixed(4);save();$('f-vcal').value=S.vcal;vs=null;peak={};base=null;syncTune();say(`Done. The ESC reads ${rawV.toFixed(1)} V, Hubline now shows ${(rawV*f).toFixed(1)} V.`)};
 // ---- power gauge: straight blocks, upright in portrait, across the screen in landscape ----
 const sc={pow:0,show:0,peak:0,hold:0,raf:0,t:0,kmh:0,bat:0,hot:false};
 function paint(){
@@ -511,8 +523,8 @@ const DEF=Object.fromEntries(T.flatMap(g=>g[1]).map(f=>[f[0],f])),NEG=['im_min',
 let edits={},busy=false,bad={};
 const src=k=>k.startsWith('a:')?appc:conf,bare=k=>k.replace('a:','');
 const dp=k=>DEF[k][3]&&DEF[k][3]<1?2:0;
-const show=(k,v)=>NEG.includes(k)?Math.abs(v):k==='erpm_max'?kmhOf(v):v;
-const store=(k,v)=>NEG.includes(k)?-v:k==='erpm_max'?v/kmhOf(1):v;
+const show=(k,v)=>/^cut/.test(k)?v*S.vcal:NEG.includes(k)?Math.abs(v):k==='erpm_max'?kmhOf(v):v;
+const store=(k,v)=>/^cut/.test(k)?v/S.vcal:NEG.includes(k)?-v:k==='erpm_max'?v/kmhOf(1):v;
 const has=k=>{const c=src(k);return !!c&&c[bare(k)]!==undefined&&(!k.startsWith('a:')||[2,5,7].includes(c.app_to_use))&&(k!=='sensor'||[0,2].includes(c.sensor))};
 const nowV=k=>+show(k,src(k)[bare(k)]).toFixed(dp(k)),val=k=>k in edits?edits[k]:has(k)?nowV(k):undefined;
 const hint=k=>/^sl/.test(k)&&has(k)?`${kmhOf(val(k)).toFixed(0)} km/h on your wheel. `:/^cut/.test(k)&&has(k)?`${(val(k)/S.cells).toFixed(2)} V per cell. `:'';
